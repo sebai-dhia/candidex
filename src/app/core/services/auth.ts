@@ -1,9 +1,15 @@
 import { Injectable, inject, signal } from '@angular/core';
 
-import { AuthStrategy } from './auth/auth.strategy';
+import { AuthStrategy, AuthToken } from './auth/auth.strategy';
 import { ChromeAuthStrategy } from '../../infrastructure/chrome/chrome-auth.strategy';
 import { WebFlowAuthStrategy } from './auth/web-flow-auth.strategy';
 import { ChromeStorageService } from '../../infrastructure/chrome/chrome-storage.service';
+
+/** Google access tokens last about an hour; used when the provider does not report a lifetime. */
+const DEFAULT_TOKEN_LIFETIME_MS = 55 * 60 * 1000;
+/** Refresh slightly early so a request never starts with a token about to expire. */
+const TOKEN_EXPIRY_MARGIN_MS = 2 * 60 * 1000;
+const SILENT_REFRESH_TIMEOUT_MS = 8_000;
 
 interface GoogleTokenCache {
   googleToken?: string;
@@ -16,6 +22,8 @@ interface GoogleTokenStorageShape {
   googleTokenExpiry?: number;
 }
 
+const TOKEN_STORAGE_KEYS = ['googleAuthCache', 'googleToken', 'googleTokenExpiry'];
+
 @Injectable({providedIn: 'root'})
 export class Auth {
   private readonly storage = inject(ChromeStorageService);
@@ -27,11 +35,14 @@ export class Auth {
 
   /** Cached token for the current session */
   private cachedToken: string | null = null;
+  private cachedExpiry = 0;
+  /** In-flight silent refresh, shared so concurrent callers trigger a single request. */
+  private refreshing: Promise<string> | null = null;
   private strategy: AuthStrategy;
 
   constructor() {
     this.strategy = this.determineStrategy();
-    this.silentCheck();  // On service init, silently check if we already have a cached token
+    void this.silentCheck();  // On service init, restore the cached token or refresh it silently
   }
 
   /** Detect browser and return the optimal auth strategy */
@@ -61,39 +72,40 @@ export class Auth {
    * Guards chrome.identity calls that can hang indefinitely when the user
    * is in a partially-signed-in or ambiguous token state.
    */
-  private withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
-    return Promise.race([
-      promise,
-      new Promise<T>((_, reject) =>
-        setTimeout(() => reject(new Error(`[Auth] ${label} timed out after ${ms}ms`)), ms)
-      )
-    ]);
+  private async withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`[Auth] ${label} timed out after ${ms}ms`)), ms);
+    });
+    try {
+      return await Promise.race([promise, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
-  /** Try to get a token without showing any popup */
+  /** Restore the cached token, or quietly ask Google for a new one. Never shows a popup. */
   private async silentCheck() {
     this.isInitializing.set(true);
     try {
-      const stored = await this.storage.getMany<GoogleTokenStorageShape>(
-        ['googleAuthCache', 'googleToken', 'googleTokenExpiry'],
-        'session'
-      );
+      const stored = await this.storage.getMany<GoogleTokenStorageShape>(TOKEN_STORAGE_KEYS, 'session');
       const data = stored.googleAuthCache || {
         googleToken: stored.googleToken,
         googleTokenExpiry: stored.googleTokenExpiry,
       };
-      const now = Date.now();
 
-      if (data?.googleToken && data.googleTokenExpiry && data.googleTokenExpiry > now) {
+      if (data.googleToken && data.googleTokenExpiry && data.googleTokenExpiry > Date.now()) {
         this.cachedToken = data.googleToken;
+        this.cachedExpiry = data.googleTokenExpiry;
         this.isConnected.set(true);
         return;
       }
 
-      this.cachedToken = null;
-      this.isConnected.set(false);
+      // Expired or missing (e.g. browser restart or extension reload): refresh quietly.
+      await this.refreshSilently(data.googleToken);
+      this.isConnected.set(true);
     } catch {
-      // No cached token or timed out: user needs to connect
+      // Google refused a silent token (signed out or access revoked): user must reconnect.
       this.isConnected.set(false);
     } finally {
       this.isInitializing.set(false);
@@ -102,9 +114,7 @@ export class Auth {
 
   /** Show the Google sign-in popup */
   async connect(): Promise<void> {
-    const token = await this.strategy.requestToken(true);
-    this.cachedToken = token;
-    await this.saveTokenCache(token);
+    await this.storeToken(await this.strategy.requestToken(true));
     this.isConnected.set(true);
   }
 
@@ -112,34 +122,69 @@ export class Auth {
   async disconnect(): Promise<void> {
     if (this.cachedToken) {
       await this.strategy.clearToken(this.cachedToken);
-      this.cachedToken = null;
     }
+    this.cachedToken = null;
+    this.cachedExpiry = 0;
     await this.clearTokenCache();
     this.isConnected.set(false);
   }
 
-  /** Get a valid token: uses cache, never shows a popup during normal use */
+  /** Get a valid token: uses cache, refreshes quietly when expired, never shows a popup. */
   async getToken(): Promise<string> {
-    if (this.cachedToken) return this.cachedToken;
+    if (this.cachedToken && this.cachedExpiry > Date.now()) return this.cachedToken;
+    return this.refreshOrDisconnect(this.cachedToken ?? undefined);
+  }
 
+  /**
+   * Replace a token the API rejected (HTTP 401) with a fresh one.
+   * If another caller already refreshed it, the current token is returned as is.
+   */
+  async refreshRejectedToken(rejectedToken: string): Promise<string> {
+    if (this.cachedToken && this.cachedToken !== rejectedToken && this.cachedExpiry > Date.now()) {
+      return this.cachedToken;
+    }
+    return this.refreshOrDisconnect(rejectedToken);
+  }
+
+  private async refreshOrDisconnect(staleToken?: string): Promise<string> {
     try {
-      const token = await this.withTimeout(this.strategy.requestToken(false), 8000, 'getToken');
-      this.cachedToken = token;
-      await this.saveTokenCache(token);
-      return token;
+      return await this.refreshSilently(staleToken);
     } catch {
       this.isConnected.set(false);
       throw new Error('Session expired. Please reconnect.');
     }
   }
 
-  private async saveTokenCache(token: string): Promise<void> {
-    await this.storage.remove(['googleAuthCache', 'googleToken', 'googleTokenExpiry'], 'local');
-    return this.storage.set(
+  /** Drop the stale token, then quietly request a new one. Concurrent calls share one request. */
+  private refreshSilently(staleToken?: string): Promise<string> {
+    this.refreshing ??= (async () => {
+      try {
+        if (staleToken) await this.strategy.invalidateToken(staleToken);
+        const result = await this.withTimeout(
+          this.strategy.requestToken(false),
+          SILENT_REFRESH_TIMEOUT_MS,
+          'refreshToken'
+        );
+        await this.storeToken(result);
+        return result.token;
+      } finally {
+        this.refreshing = null;
+      }
+    })();
+    return this.refreshing;
+  }
+
+  private async storeToken({ token, expiresInSec }: AuthToken): Promise<void> {
+    const lifetimeMs = expiresInSec ? expiresInSec * 1000 : DEFAULT_TOKEN_LIFETIME_MS;
+    this.cachedToken = token;
+    this.cachedExpiry = Date.now() + Math.max(lifetimeMs - TOKEN_EXPIRY_MARGIN_MS, 0);
+
+    await this.storage.remove(TOKEN_STORAGE_KEYS, 'local');
+    await this.storage.set(
       {
         googleAuthCache: {
           googleToken: token,
-          googleTokenExpiry: Date.now() + 55 * 60 * 1000,
+          googleTokenExpiry: this.cachedExpiry,
         } satisfies GoogleTokenCache,
       },
       'session'
@@ -147,7 +192,7 @@ export class Auth {
   }
 
   private async clearTokenCache(): Promise<void> {
-    await this.storage.remove(['googleAuthCache', 'googleToken', 'googleTokenExpiry'], 'session');
-    await this.storage.remove(['googleAuthCache', 'googleToken', 'googleTokenExpiry'], 'local');
+    await this.storage.remove(TOKEN_STORAGE_KEYS, 'session');
+    await this.storage.remove(TOKEN_STORAGE_KEYS, 'local');
   }
 }
