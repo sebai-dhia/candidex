@@ -1,17 +1,19 @@
 # <img src="public/candidex_logo.png" alt="Candidex logo" width="36" align="left" /> Candidex
 
-An open-source browser extension for tracking job applications without giving your data to another hiring platform.
+**Free, open-source job application tracker that saves straight into your own Google Sheet.**
+
+No subscription. No third-party account. No backend server. Works on LinkedIn, Indeed, Greenhouse, Lever, Workday, and any company career page.
 
 <p align="left">
   <a href="https://chromewebstore.google.com/detail/candidex/nbmbbbdlnkoaaomijbmjllmgojpkoknm">
-    <img src="https://img.shields.io/badge/Chrome_Web_Store-Candidex-4285F4?style=flat&logo=googlechrome&logoColor=white" alt="Available on Chrome Web Store" />
+    <img src="https://img.shields.io/badge/Chrome_Web_Store-Install_Free-4285F4?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Install Candidex free on Chrome Web Store" />
   </a>
   <a href="LICENSE">
-    <img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" />
+    <img src="https://img.shields.io/badge/License-MIT-blue?style=for-the-badge" alt="License: MIT" />
   </a>
 </p>
 
-Candidex opens as a slide-out panel on top of the page you are browsing, lets you save applications in seconds, and keeps everything in your own Google Sheet.
+Candidex opens as a lightweight slide-out panel on top of any job listing, lets you log applications in seconds (manually or with optional BYO-key AI capture), and syncs directly to a Google Sheet in your own Google Drive.
 
 ![Candidex in use on a job search page](landing/images/promotional.png)
 
