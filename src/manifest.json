@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "Candidex - Job Application Tracker for Google Sheets",
+  "name": "Candidex - Track Job Applications in Your Own Google Sheet",
   "short_name": "Candidex",
   "description": "Track job applications from LinkedIn, Indeed & any career page straight into your own Google Sheet. Free, open-source, no paywall.",
   "version": "1.1.6",

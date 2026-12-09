@@ -7,7 +7,7 @@ Reference copy for the [Chrome Web Store Developer Dashboard](https://chrome.web
 ## Extension Name (from `src/manifest.json`, max 75 chars)
 
 ```text
-Candidex - Job Application Tracker for Google Sheets
+Candidex - Track Job Applications in Your Own Google Sheet
 ```
 
 ## Short Description (from `src/manifest.json`, max 132 chars)
